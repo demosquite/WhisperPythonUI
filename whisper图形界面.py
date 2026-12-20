@@ -16,7 +16,7 @@ Whisper 批量字幕生成器（Faster-Whisper 的图形界面；默认复用本
   - 生成的 .srt 和视频放在同一目录、同名，PotPlayer 打开视频会自动加载
   - 可以先“生成试看”：只截取视频开头几分钟生成字幕，先看效果再处理完整视频
   - 模型文件夹可以自己选，不限于默认的引擎模型目录
-  - 处理时只提示“正在生成 + 已用时”，进度条滚动表示引擎在干活，不需要盯着百分比
+  - 处理时两条进度条都在“往前走”：上面一条是当前视频的实际进度（引擎报的百分比/剩余时间/速度，并行时显示各任务进度），下面一条是整批总进度（已完成文件数 + 当前文件进度）
 """
 import argparse
 import codecs
@@ -299,14 +299,67 @@ def auto_jobs_heuristic(opts):
     return max(1, min(3, jobs))
 
 
+def _norm_sig_path(value):
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    try:
+        return os.path.normcase(os.path.normpath(s))
+    except Exception:
+        return s
+
+
+def normalize_jobs_sig(sig):
+    """把签名里的大小写、斜杠写法统一掉，避免同一模型/目录因为写法不同而对不上"""
+    parts = str(sig or "").split("|")
+    if len(parts) != 4:
+        return str(sig or "")
+    return "|".join([parts[0].strip(), parts[1].strip().lower(), parts[2].strip().lower(),
+                     _norm_sig_path(parts[3])])
+
+
 def jobs_signature(opts):
     """并行测试结果对应的模型/设备组合；换了其中任何一项，旧测试结果就作废"""
-    return "|".join([
-        str(getattr(opts, "model", "")),
-        str(getattr(opts, "device", "cuda")),
-        str(getattr(opts, "compute", "int8")),
+    return normalize_jobs_sig("|".join([
+        str(getattr(opts, "model", "") or ""),
+        str(getattr(opts, "device", "cuda") or ""),
+        str(getattr(opts, "compute", "int8") or ""),
         str(getattr(opts, "model_dir", "") or ""),
-    ])
+    ]))
+
+
+def jobs_sig_map(settings_data):
+    """所有模型/设备组合各自的并行测试记录：签名 -> 记录。
+    不同模型的“最佳并行数”不一样，所以按签名分开存，换模型不会串用别家的结果。"""
+    out = {}
+    if not isinstance(settings_data, dict):
+        return out
+    m = settings_data.get("auto_jobs_by_sig")
+    if isinstance(m, dict):
+        for sig, rec in m.items():
+            if isinstance(rec, dict) and rec.get("jobs"):
+                key = normalize_jobs_sig(sig)
+                rec = dict(rec)
+                rec["sig"] = key
+                out[key] = rec
+    old = settings_data.get("auto_jobs")
+    if isinstance(old, dict) and old.get("jobs") and old.get("sig"):
+        key = normalize_jobs_sig(old["sig"])
+        if key not in out:
+            rec = dict(old)
+            rec["sig"] = key
+            out[key] = rec   # 兼容旧版只存了最近一条记录的设置
+    return out
+
+
+def find_jobs_record(settings_data, sig):
+    """按签名取当前模型/设备对应的并行测试结果；没测过返回 None"""
+    if not sig:
+        return None
+    rec = jobs_sig_map(settings_data).get(sig)
+    if isinstance(rec, dict) and rec.get("jobs"):
+        return rec
+    return None
 
 
 class DirIndex:
@@ -505,9 +558,13 @@ def transcribe_one(video, opts, log_path, on_update=None, stop_event=None, proc_
         logf.write(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} | {video} =====\n")
         logf.write("CMD: " + subprocess.list2cmdline(cmd) + "\n")
         logf.flush()
+    popen_kw = {}
+    if os.name == "nt":
+        # CREATE_NO_WINDOW：不再弹出黑色的引擎控制台窗口，引擎进度输出直接由程序读取并显示在界面上
+        popen_kw["creationflags"] = 0x08000000
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        env=env, cwd=str(ENGINE.parent),
+        env=env, cwd=str(ENGINE.parent), **popen_kw,
     )
     if proc_holder is not None:
         proc_holder.add(proc)
@@ -652,10 +709,10 @@ def benchmark_jobs(sample_video, base_opts, log_path, stop_event=None, registry=
     """
     max_jobs = max(1, min(MAX_JOBS, int(max_jobs or MAX_JOBS)))
 
-    def emit(text):
+    def emit(text, pct=None):
         if on_progress is not None:
             try:
-                on_progress(text)
+                on_progress(text, pct)
             except Exception:
                 pass
 
@@ -692,6 +749,7 @@ def benchmark_jobs(sample_video, base_opts, log_path, stop_event=None, registry=
                     emit(f"显存余量不足（当前峰值 {results[-1]['peak_mb']} / {total_vram} MB），不再试同时 {n} 个")
                     break
             emit(f"正在测试同时处理 {n} 个…")
+            stage_pct = {}
             sampler = {"stop": False, "peak": 0}
             sampler_thread = None
             if use_gpu and total_vram:
@@ -715,8 +773,18 @@ def benchmark_jobs(sample_video, base_opts, log_path, stop_event=None, registry=
                 o.force = True
                 o.skip_existing = False
                 o.recursive = False
+
+                def _upd(info, j=j):
+                    p = info.get("percent")
+                    if p is None:
+                        p = info.get("est_percent") or 0.0
+                    stage_pct[j] = float(p)
+                    avg = sum(stage_pct.values()) / n
+                    emit(f"正在测试同时处理 {n} 个… 本档进度约 {min(100.0, avg):.0f}%",
+                         ((n - 1) + min(100.0, avg) / 100.0) / max_jobs * 100.0)
+
                 try:
-                    st, _, _ = transcribe_one(clip, o, log_path, on_update=lambda info: None,
+                    st, _, _ = transcribe_one(clip, o, log_path, on_update=_upd,
                                               stop_event=stop_event, proc_holder=registry)
                 except Exception:
                     st = "fail"
@@ -1446,6 +1514,10 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
             if old_val not in found:
                 f["var"].set(choices[0][0])
         append_log(f"模型文件夹已切换：{new_dir}（可用模型：{', '.join(sorted(found))}）\n", "dim")
+        try:
+            update_auto_info()   # 模型目录/列表变了，重新判断当前模型的实测结果是否还对得上
+        except Exception:
+            pass
         return True
 
     def choose_model_dir():
@@ -1546,29 +1618,55 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
         row=r, column=2, sticky="w", padx=(12, 0), pady=4)
     r += 1
 
+    def current_ui_opts():
+        """不经过校验，直接从当前界面读出模型/设备/精度/模型目录，用于判断实测结果是否还适用于当前选择"""
+        def val(key, default=""):
+            f = fields.get(key)
+            if not f:
+                return default
+            try:
+                if "map" in f:
+                    return f["map"].get(f["var"].get(), default)
+                return f["var"].get() if isinstance(f["var"].get(), str) else default
+            except Exception:
+                return default
+        return argparse.Namespace(
+            model=val("model"), device=val("device", "cuda"), compute=val("compute", "int8"),
+            model_dir=model_dir_var.get().strip().strip('"') or None,
+        )
+
     def update_auto_info(opts=None):
+        """旁边那行提示：只显示“当前模型/设备”对应的实测结果；换了模型没测过就明确说没测过"""
         mode = parallel_choices.get(parallel_var.get(), "auto")
         if mode != "auto":
             auto_info_var.set(f"手动固定同时 {mode} 个；点“测试最佳并行数”可看本机实测速度")
             return
-        aj = settings.get("auto_jobs")
-        if isinstance(aj, dict) and aj.get("jobs"):
-            if opts is not None and aj.get("sig") != jobs_signature(opts):
-                auto_info_var.set(f"上次实测（{aj.get('model', '')}）为 {aj.get('jobs')} 个；当前模型/设备不同，建议重新测试")
-            else:
-                auto_info_var.set(f"自动：上次实测（{aj.get('model', '')}）最佳同时 {aj.get('jobs')} 个")
+        cur = opts if opts is not None else current_ui_opts()
+        cur_model = str(getattr(cur, "model", "") or "")
+        rec = find_jobs_record(settings, jobs_signature(cur))
+        if rec:
+            auto_info_var.set(f"自动：当前「{rec.get('model') or cur_model}」上次实测最佳同时 {rec.get('jobs')} 个")
         else:
-            auto_info_var.set("还没测试过：启动时按空闲显存估算；点“测试最佳并行数”更准")
+            auto_info_var.set(f"自动：当前「{cur_model}」还没实测过，先按空闲显存估算；点“测试最佳并行数”测一次更准")
 
     parallel_combo.bind("<<ComboboxSelected>>", lambda e: update_auto_info())
+    for _key in ("model", "device", "compute"):
+        _f = fields.get(_key)
+        _w = _f.get("widget") if _f else None
+        if _w is not None:
+            _w.bind("<<ComboboxSelected>>", lambda e: update_auto_info(), add="+")
+    try:
+        model_dir_var.trace_add("write", lambda *a: update_auto_info())
+    except Exception:
+        pass
     update_auto_info()
 
-    # ---------- 进度（两条进度条紧挨着：上=当前视频滚动条，下=总进度条） ----------
+    # ---------- 进度（两条进度条紧挨着：上=当前视频真实进度 0~100%，下=整批总进度） ----------
     prog_frame = ttk.Frame(body)
     prog_frame.pack(fill="x", pady=(6, 0))
     status_var = tk.StringVar(value="选好视频和参数后，点下面的“开始生成字幕”。")
     ttk.Label(prog_frame, textvariable=status_var, foreground="#374151").pack(anchor="w")
-    file_progress = ttk.Progressbar(prog_frame, mode="indeterminate", maximum=100, value=0)
+    file_progress = ttk.Progressbar(prog_frame, mode="determinate", maximum=100, value=0)
     file_progress.pack(fill="x", pady=(3, 0))
     info_row = ttk.Frame(prog_frame)
     info_row.pack(fill="x", pady=(2, 2))
@@ -1642,17 +1740,22 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
         def __init__(self):
             self.queue = queue.Queue()
             self.running = False
-            self.tick = 0
             self.stop_event = threading.Event()
             self.registry = ProcRegistry()
-            self.active = {}        # 正在处理的视频：序号 -> [文件名, 已用时]
+            # 正在处理的视频：序号 -> {name, elapsed, pct, est, eta, speed, reported}
+            self.active = {}
             self.completed = 0      # 本次已完成的视频数
+            self.total_n = 0        # 本次待处理总数
             self.jobs_running = 1   # 本次任务实际并行数
             self.inputs = [add_files_btn, clear_btn, path_list, chk_recursive, chk_skip, chk_force,
                            out_entry, out_btn, model_dir_entry, model_dir_btn, reload_models_btn,
                            demo_min_entry, demo_btn, bench_btn] + fmt_widgets
             self.last_args = []
             self.apply_saved(settings)
+            try:
+                update_auto_info()   # 恢复上次保存的模型/设备后，再刷新一次“当前模型”的并行实测提示
+            except Exception:
+                pass
 
         # ---------- 设置读写 ----------
         def apply_saved(self, data):
@@ -1711,6 +1814,7 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                 "model_dir": model_dir_var.get().strip().strip('"'),
                 "parallel": parallel_choices.get(parallel_var.get(), "auto"),
                 "auto_jobs": settings.get("auto_jobs"),
+                "auto_jobs_by_sig": settings.get("auto_jobs_by_sig"),
                 "demo_minutes": dm,
                 "last_dir": last_dir(),
                 "last_paths": list(paths),
@@ -1921,14 +2025,14 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
 
         # ---------- 并行数：解析 / 显存提醒 / 本机测试 ----------
         def resolve_jobs(self, opts):
-            """把“同时处理视频数”的选择变成数字：自动=有本机实测用实测，否则按空闲显存估算"""
+            """把“同时处理视频数”的选择变成数字：自动=找当前模型/设备自己的实测记录，没测过就按空闲显存估算"""
             mode = parallel_choices.get(parallel_var.get(), "auto")
             if mode != "auto":
                 return max(1, min(MAX_JOBS, int(mode)))
-            aj = settings.get("auto_jobs")
-            if isinstance(aj, dict) and aj.get("jobs") and aj.get("sig") == jobs_signature(opts):
+            rec = find_jobs_record(settings, jobs_signature(opts))
+            if rec:
                 try:
-                    return max(1, min(MAX_JOBS, int(aj["jobs"])))
+                    return max(1, min(MAX_JOBS, int(rec["jobs"])))
                 except (TypeError, ValueError):
                     pass
             return auto_jobs_heuristic(opts)
@@ -1959,8 +2063,8 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
             self.registry = ProcRegistry()
             self.active = {}
             self.completed = 0
+            self.total_n = 0
             self.jobs_running = max(1, int(jobs or 1))
-            self.tick = 0
             log_text.configure(state="normal")
             log_text.delete("1.0", "end")
             log_text.configure(state="disabled")
@@ -1969,7 +2073,7 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
             detail_var.set("")
             try:
                 file_progress.stop()
-                file_progress.configure(mode="indeterminate", value=0)
+                file_progress.configure(value=0)
             except Exception:
                 pass
             status_var.set(status_text)
@@ -1979,18 +2083,58 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
             self.set_inputs_state("disabled")
 
         def refresh_active_text(self):
-            """并行时把每个在跑任务的已用时拼到状态行里"""
+            """状态行：单个任务显示真实进度/剩余时间/速度；并行时显示各任务的百分比和已用时"""
             if not self.active:
                 return
-            items = list(self.active.items())
+            items = list(self.active.values())
             if len(items) == 1:
-                _, (nm, el) = items[0]
-                dots = "." * (1 + (self.tick // 5) % 3)
-                detail_var.set(f"已用时 {fmt_time(el)} ｜ 正在生成中{dots}")
+                a = items[0]
+                head = f"已用时 {fmt_time(a['elapsed'])}"
+                if not a["reported"] and a["pct"] <= 0:
+                    detail_var.set(head + " ｜ 正在启动引擎…")
+                    return
+                bits = [head, f"进度约 {a['pct']:.0f}%" if a["est"] else f"进度 {a['pct']:.0f}%"]
+                eta = a.get("eta")
+                if a["pct"] < 100 and isinstance(eta, (int, float)) and eta >= 1:
+                    bits.append(f"剩余约 {fmt_clock(eta)}")
+                speed = a.get("speed")
+                if isinstance(speed, (int, float)) and speed > 0:
+                    bits.append(f"速度 {speed:.1f}×")
+                if a["pct"] >= 100:
+                    bits.append("正在写入字幕…")
+                detail_var.set(" ｜ ".join(bits))
             else:
-                parts = [f"{shorten(nm, 18)} {fmt_time(el)}" for _, (nm, el) in items[:4]]
+                parts = []
+                for a in items[:4]:
+                    tag = f"约{a['pct']:.0f}%" if a["est"] else f"{a['pct']:.0f}%"
+                    parts.append(f"{shorten(a['name'], 18)} {tag} · {fmt_time(a['elapsed'])}")
                 more = f" 等 {len(items)} 个" if len(items) > 4 else ""
                 detail_var.set(f"并行 {len(items)} 个：" + " ｜ ".join(parts) + more)
+
+        def _refresh_file_bar(self):
+            """上面那条进度条：当前视频实际进度；并行时取所有在跑任务的平均进度"""
+            if not self.active:
+                return
+            vals = [max(0.0, min(100.0, float(a["pct"]))) for a in self.active.values()]
+            try:
+                file_progress.configure(value=sum(vals) / len(vals))
+            except Exception:
+                pass
+
+        def _refresh_overall_bar(self):
+            """下面那条进度条：已完成文件数 + 在跑任务的小数进度，让整批进度连续往前走"""
+            if self.total_n <= 0:
+                return
+            done_frac = self.completed + sum(
+                max(0.0, min(100.0, float(a["pct"]))) for a in self.active.values()) / 100.0
+            done_frac = min(float(self.total_n), done_frac)
+            try:
+                progress.configure(value=done_frac)
+            except Exception:
+                pass
+            pct_all = int(done_frac / self.total_n * 100.0)
+            par = f"，同时 {self.jobs_running} 个" if self.jobs_running > 1 else ""
+            overall_var.set(f"总进度：{self.completed} / {self.total_n}（{pct_all}%{par}）")
 
         def start(self):
             if self.running:
@@ -2082,8 +2226,7 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
             self.last_args = list(args)
             self.begin_run(f"正在测试最佳并行数（用 {opts.model} 实测 1~{MAX_JOBS} 个同时处理）…", 1)
             try:
-                file_progress.configure(mode="indeterminate", value=0)
-                file_progress.start(15)
+                file_progress.configure(value=0)
             except Exception:
                 pass
             threading.Thread(target=self.bench_worker, args=(sample, opts), daemon=True).start()
@@ -2096,7 +2239,7 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                 q.put(("log", "测试只截取开头约 45 秒到临时文件夹运行，不会改动原视频和已生成的字幕。\n", "dim"))
                 result = benchmark_jobs(
                     sample, opts, log_path, stop_event=self.stop_event, registry=self.registry,
-                    on_progress=lambda text: q.put(("bench_progress", text)),
+                    on_progress=lambda text, pct=None: q.put(("bench_progress", text, pct)),
                 )
                 q.put(("done", {"bench": True, "log_path": str(log_path), **result}))
             except Exception as exc:
@@ -2308,7 +2451,9 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                         append_log(msg[1], msg[2])
                     elif kind == "total":
                         _, todo_n, skipped, total_n = msg[:4]
+                        self.total_n = todo_n
                         progress.configure(maximum=max(todo_n, 1), value=0)
+                        file_progress.configure(value=0)
                         if todo_n == 0:
                             overall_var.set(f"总进度：0 / 0（共 {total_n} 个视频，全部已有字幕）")
                             status_var.set(f"共 {total_n} 个视频，全部已有字幕，无需处理。")
@@ -2321,7 +2466,8 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                         _, i, n, path_str = msg
                         is_demo = path_str.startswith("试看：")
                         name = path_str[3:] if is_demo else Path(path_str).name
-                        self.active[i] = [name, 0.0]
+                        self.active[i] = {"name": name, "elapsed": 0.0, "pct": 0.0, "est": True,
+                                          "eta": None, "speed": None, "reported": False}
                         if self.jobs_running > 1:
                             status_var.set(f"正在处理 {shorten(name, 34)}（同时 {self.jobs_running} 个，已完成 {self.completed}/{n}）")
                         elif is_demo:
@@ -2329,33 +2475,40 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                         else:
                             status_var.set(f"正在处理 {i}/{n}：{shorten(name, 46)}")
                         detail_var.set("已用时 00:00 ｜ 正在启动引擎…")
-                        try:
-                            file_progress.configure(mode="indeterminate", value=0)
-                            file_progress.start(15)
-                        except Exception:
-                            pass
+                        self._refresh_file_bar()
+                        self._refresh_overall_bar()
                     elif kind == "progress":
-                        # 只告诉用户“正在生成、已经跑了多久”，进度条保持滚动即可
+                        # 引擎实际输出的百分比/剩余时间/速度直接驱动进度条与状态行
                         _, i, name, info = msg
-                        self.tick += 1
                         elapsed_now = float(info.get("elapsed", 0) or 0)
-                        if i in self.active:
-                            self.active[i][1] = elapsed_now
+                        real_pct = info.get("percent")
+                        if real_pct is not None:
+                            pct, est = float(real_pct), False
+                            eta = info.get("eta")
+                            speed = info.get("speed")
                         else:
-                            self.active[i] = [name, elapsed_now]
+                            pct, est = float(info.get("est_percent", 0.0) or 0.0), True
+                            eta = info.get("est_eta", info.get("eta"))
+                            speed = info.get("speed_est", info.get("speed"))
+                        self.active[i] = {"name": name, "elapsed": elapsed_now, "pct": pct, "est": est,
+                                          "eta": eta, "speed": speed, "reported": real_pct is not None}
                         self.refresh_active_text()
+                        self._refresh_file_bar()
+                        self._refresh_overall_bar()
                     elif kind == "file_done":
                         _, status, path_str, elapsed, hint, i, n, seq = msg
                         self.active.pop(i, None)
                         self.completed = max(self.completed, int(seq))
-                        progress.configure(value=self.completed)
-                        overall_var.set(f"总进度：{self.completed} / {n}" + (f"（同时 {self.jobs_running} 个）" if self.jobs_running > 1 else ""))
-                        try:
-                            if not self.active:
-                                file_progress.stop()
-                                file_progress.configure(mode="determinate", value=100 if status in ("ok", "empty") else 0)
-                        except Exception:
-                            pass
+                        if self.total_n <= 0:
+                            self.total_n = n
+                        if self.active:
+                            self._refresh_file_bar()
+                        else:
+                            try:
+                                file_progress.configure(value=100 if status in ("ok", "empty") else 0)
+                            except Exception:
+                                pass
+                        self._refresh_overall_bar()
                         p = Path(path_str)
                         if status == "ok":
                             append_log(f"[{self.completed}/{n}] 完成  {p.name}   （用时 {fmt_time(elapsed)}）\n", "ok")
@@ -2374,6 +2527,11 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                     elif kind == "bench_progress":
                         status_var.set("正在测试最佳并行数…")
                         detail_var.set(msg[1])
+                        if len(msg) > 2 and msg[2] is not None:
+                            try:
+                                file_progress.configure(value=max(0.0, min(100.0, float(msg[2]))))
+                            except Exception:
+                                pass
                         overall_var.set("并行测试中：只跑临时片段，不会改动原视频和字幕")
                     elif kind == "fatal":
                         append_log("\n出错了：\n" + msg[1] + "\n", "fail")
@@ -2401,7 +2559,7 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
             stop_btn.configure(state="disabled")
             try:
                 file_progress.stop()
-                file_progress.configure(mode="determinate", value=0)
+                file_progress.configure(value=0)
             except Exception:
                 pass
             if s.get("bench"):
@@ -2463,7 +2621,9 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                     try:
                         print("SELFTEST_RESULT " + json.dumps(
                             {"bench": True, "best": best, "results": results,
-                             "auto_jobs": settings.get("auto_jobs"), "stopped": bool(s.get("stopped"))},
+                             "auto_jobs": settings.get("auto_jobs"),
+                             "auto_jobs_by_sig": settings.get("auto_jobs_by_sig"),
+                             "stopped": bool(s.get("stopped"))},
                             ensure_ascii=False))
                     except Exception:
                         pass
@@ -2495,17 +2655,22 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                     line += f"（约 {r['rate'] * 60:.1f} 个/分钟）"
                 lines.append(line)
             model = s.get("model") or ""
-            settings["auto_jobs"] = {
+            rec = {
                 "jobs": best, "sig": s.get("sig") or "", "model": model, "results": results,
                 "tested_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
+            by_sig = jobs_sig_map(settings)
+            if rec["sig"]:
+                by_sig[rec["sig"]] = rec
+            settings["auto_jobs_by_sig"] = by_sig
+            settings["auto_jobs"] = rec             # 保留“最近一次实测”，兼容旧逻辑
             parallel_var.set(list(parallel_choices)[0])   # 切回“自动”，测试结果立刻生效
             update_auto_info()
             self.save_settings()
             append_log("\n并行测试结果（片段约 %g 秒，模型 %s）：\n" % (float(s.get("clip_seconds") or 0), model), "head")
             for line in lines:
                 append_log("  " + line + "\n", "dim")
-            append_log(f"本机最佳：同时处理 {best} 个。已切到“自动”，下次开始就按这个数并行。\n", "ok")
+            append_log(f"本机最佳：同时处理 {best} 个（只对「{model}」和当前设备/精度生效，换模型会各用各的实测结果）。已切到“自动”，下次开始就按这个数并行。\n", "ok")
             overall_var.set(f"并行测试完成：最佳同时处理 {best} 个")
             detail_var.set("")
             status_var.set(f"测试完成：本机最佳同时处理 {best} 个（{model}）")
@@ -2513,7 +2678,9 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                 try:
                     messagebox.showinfo("并行测试完成",
                                         f"本机用「{model}」的最佳同时处理数是 {best} 个。\n\n"
-                                        "已自动设为“自动”，点“开始生成字幕”就会按这个数并行。\n\n" + "\n".join(lines))
+                                        "已自动设为“自动”，点“开始生成字幕”就会按这个数并行。\n"
+                                        "注意：这个结果只对当前模型/设备/精度生效，换模型后请再测一次（各模型的实测结果会分别记住）。\n\n"
+                                        + "\n".join(lines))
                 except Exception:
                     pass
             selftest_out()
