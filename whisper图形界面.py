@@ -65,9 +65,10 @@ MODEL_LABELS = {
 }
 GROUPS = ["基础", "解码", "识别与VAD", "字幕排版", "音频处理", "高级"]
 
-# 估算进度用的平均速度（音频秒/实际秒），跑完一个视频后会用实测值自动更新
+# 估算进度用的平均速度（音频秒/实际秒）；只记录引擎自己报告的速度，不再用总耗时倒推（容易被中途停止/短测试带偏）
 SPEED_CALIB = {"large-v3-turbo": 1.6, "tiny": 5.0, "_default": 1.5}
 STARTUP_EST = 4.0   # 模型加载等启动耗时估计（秒）
+NO_PROGRESS_FALLBACK = 25.0   # 引擎超过这么多秒还没输出任何真实进度，才启用估算进度兜底
 MAX_JOBS = 4        # 同时处理视频数的上限（自动测试最多测到这里）
 _LOG_LOCK = threading.Lock()   # 多个并行任务写同一个日志文件时的互斥锁
 
@@ -575,9 +576,12 @@ def transcribe_one(video, opts, log_path, on_update=None, stop_event=None, proc_
         """后台读取引擎输出：一边写入日志，一边解析进度条、记录最近输出"""
         dec = codecs.getincrementaldecoder("utf-8")("replace")
         buf = ""
+        # 必须用 read1（有多少读多少），不能用 read(4096)：后者要攒满 4096 字节或等进程结束才返回，
+        # 引擎明明在实时输出进度，界面却会长时间不动、然后一下子跳一大截
+        read_some = getattr(proc.stdout, "read1", proc.stdout.read)
         try:
             while True:
-                chunk = proc.stdout.read(4096)
+                chunk = read_some(4096)
                 if not chunk:
                     break
                 text = dec.decode(chunk)
@@ -638,9 +642,11 @@ def transcribe_one(video, opts, log_path, on_update=None, stop_event=None, proc_
         elapsed_now = time.time() - t0
         info["elapsed"] = elapsed_now
         info["duration"] = duration
-        info["speed_est"] = speed_est
-        if info["percent"] is None and duration > 0:
-            # 引擎自带的进度条要等进程结束才吐出来，这里按时长和平均速度估算进度
+        if isinstance(state.get("speed"), (int, float)) and 0.05 <= float(state["speed"]) <= 200:
+            speed_est = float(state["speed"])   # 引擎报告的实时速度，后续估算兜底以它为准
+        info["speed_est"] = round(speed_est, 3)
+        if info["percent"] is None and duration > 0 and elapsed_now >= NO_PROGRESS_FALLBACK:
+            # 兜底：引擎长时间一个进度都没吐时才按速度估算（正常几秒内就会有真实进度）
             done_est = max(0.0, elapsed_now - STARTUP_EST) * speed_est
             frac = min(0.97, done_est / duration)
             info["est_percent"] = round(frac * 100, 1)
@@ -663,13 +669,19 @@ def transcribe_one(video, opts, log_path, on_update=None, stop_event=None, proc_
     if proc_holder is not None:
         proc_holder.discard(proc)
     elapsed = time.time() - t0
-    if duration > 0 and elapsed > STARTUP_EST + 1:
-        try:
-            real_speed = duration / (elapsed - STARTUP_EST)
-            if real_speed > 0.05:
-                SPEED_CALIB[str(opts.model)] = round(real_speed, 3)
-        except Exception:
-            pass
+    stopped = stop_event is not None and stop_event.is_set()
+    last_speed = state.get("speed")
+    if not stopped:
+        # 只记录引擎自己报告的稳定速度（比“时长/总耗时”可靠：不会被模型加载耗时、中途停止或短测试带偏）
+        if isinstance(last_speed, (int, float)) and 0.05 <= float(last_speed) <= 200:
+            SPEED_CALIB[str(opts.model)] = round(float(last_speed), 3)
+        elif last_speed is None and duration > 0 and elapsed > STARTUP_EST + 5:
+            try:
+                real_speed = duration / (elapsed - STARTUP_EST)
+                if 0.2 <= real_speed <= 60:
+                    SPEED_CALIB[str(opts.model)] = round(real_speed, 3)
+            except Exception:
+                pass
     if on_update is None:
         print(" " * 160, end="\r", flush=True)
 
@@ -2486,6 +2498,8 @@ def run_gui(initial_folders, selftest=False, selftest_mode="full", demo_minutes=
                             pct, est = float(real_pct), False
                             eta = info.get("eta")
                             speed = info.get("speed")
+                            if not isinstance(speed, (int, float)):
+                                speed = info.get("speed_est")
                         else:
                             pct, est = float(info.get("est_percent", 0.0) or 0.0), True
                             eta = info.get("est_eta", info.get("eta"))
